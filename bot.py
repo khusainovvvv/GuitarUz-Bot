@@ -72,6 +72,13 @@ CHORDS = {  # E A D G B e
     "Hm": ("x24432", "Barre 2-ladda, 6-torni chalmang."),
 }
 
+# Dars raqami (0 dan boshlanadi) -> video file_id.
+# file_id olish: botga videoni admin akkauntdan yuboring, bot file_id ni qaytaradi.
+VIDEOS = {
+    # 0: "BAACAgIAAxkBAA...",
+    # 2: "BAACAgIAAxkBAA...",
+}
+
 TUNING = ("<b>🎵 Standart sozlash (EADGBE)</b>\n\n"
           "6-tor — E (Mi)\n5-tor — A (Lya)\n4-tor — D (Re)\n3-tor — G (Sol)\n2-tor — B (Si)\n1-tor — e (Mi)\n\n"
           "💡 Telefonga bepul tyuner ilovasini oʻrnating yoki 5-ladda qoʻshni torni tekshiring: "
@@ -100,11 +107,23 @@ def back_kb(to="home"):
     b.button(text="⬅️ Orqaga", callback_data=to)
     return b.as_markup()
 
-async def show(cb: CallbackQuery, text, kb):
-    try:
-        await cb.message.edit_text(text, reply_markup=kb)
-    except Exception:
-        pass  # matn o'zgarmagan bo'lsa
+async def show(cb: CallbackQuery, text, kb, video=None):
+    msg = cb.message
+    if video or msg.video:
+        # video xabarni matnga (yoki aksincha) tahrirlab bo'lmaydi: eskisini o'chirib, yangisini yuboramiz
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        if video:
+            await msg.answer_video(video, caption=text, reply_markup=kb)
+        else:
+            await msg.answer(text, reply_markup=kb)
+    else:
+        try:
+            await msg.edit_text(text, reply_markup=kb)
+        except Exception:
+            pass  # matn o'zgarmagan bo'lsa
     await cb.answer()
 
 # ---------- Handlerlar ----------
@@ -135,7 +154,7 @@ async def lesson(cb: CallbackQuery):
     if i < len(LESSONS) - 1:
         b.button(text="Keyingi ▶️", callback_data=f"lesson_{i+1}")
     b.button(text="📚 Darslar", callback_data="lessons")
-    await show(cb, f"<b>{title}</b>\n\n{text}", b.adjust(2, 1).as_markup())
+    await show(cb, f"<b>{title}</b>\n\n{text}", b.adjust(2, 1).as_markup(), video=VIDEOS.get(i))
 
 @dp.callback_query(F.data == "chords")
 async def chords(cb: CallbackQuery):
@@ -176,6 +195,10 @@ async def send_all(m: Message):
             fail += 1
         await asyncio.sleep(0.05)
     await m.answer(f"✅ Yuborildi: {ok}\n❌ Xato: {fail}")
+
+@dp.message(F.video, F.from_user.id == ADMIN_ID)
+async def get_file_id(m: Message):
+    await m.answer(f"🎬 Video file_id:\n<code>{m.video.file_id}</code>\n\nBuni bot.py dagi VIDEOS ga qoʻying.")
 
 # ---------- Ishga tushirish ----------
 async def on_startup(bot: Bot):
