@@ -2,7 +2,7 @@
 Muhit oʻzgaruvchilari: BOT_TOKEN, ADMIN_ID, STORAGE_CHAT_ID (maʼlumotlar saqlanadigan yopiq kanal).
 WEBHOOK_URL yoki RENDER_EXTERNAL_URL boʻlsa — webhook rejimi, aks holda polling.
 """
-import asyncio, json, logging, os
+import asyncio, json, logging, os, time
 from html import escape as esc
 
 from aiogram import Bot, Dispatcher, F
@@ -12,7 +12,7 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
-                           InputMediaDocument, Message)
+                           InputMediaDocument, LabeledPrice, Message, PreCheckoutQuery)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
@@ -28,6 +28,7 @@ BASE_URL = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
 PORT = int(os.getenv("PORT", "8080"))
 WEBHOOK_PATH = "/webhook"
 SECRET = os.getenv("WEBHOOK_SECRET", "guitaruz_secret")
+SUPPORT = os.getenv("SUPPORT_USERNAME", "")  # masalan: khusainov (@ belgisiz)
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
@@ -38,7 +39,7 @@ def is_admin(uid):
 # ---------- Saqlash: yopiq kanaldagi pin qilingan JSON fayl ----------
 # Render bepul serverida disk qayta ishga tushganda tozalanadi, shuning uchun
 # boʻlimlar, videolar va foydalanuvchilar Telegram kanalida saqlanadi.
-DATA = {"sections": [], "users": {}, "next_id": 1}
+DATA = {"sections": [], "users": {}, "next_id": 1, "premium": {}}
 STORE_MSG_ID = None
 save_lock = asyncio.Lock()
 
@@ -54,6 +55,7 @@ async def load_store():
             f = await bot.download(pm.document)
             DATA.update(json.loads(f.read().decode("utf-8")))
             STORE_MSG_ID = pm.message_id
+            DATA.setdefault("premium", {})
             log.info("Maʼlumotlar yuklandi: %d boʻlim, %d foydalanuvchi",
                      len(DATA["sections"]), len(DATA["users"]))
     except Exception as e:
@@ -84,6 +86,28 @@ async def add_user(u):
 
 def sec(sid):
     return next((s for s in DATA["sections"] if s["id"] == sid), None)
+
+# ---------- Premium ----------
+# Narxlar Telegram Stars (⭐) da. Raqamlarni xohlagancha oʻzgartirishingiz mumkin.
+PLANS = {
+    "p1":  ("1 oy",  30,  50),
+    "p3":  ("3 oy",  90,  125),
+    "p12": ("12 oy", 365, 500),
+}
+
+def premium_until(uid):
+    return DATA["premium"].get(str(uid), 0)
+
+def has_premium(uid):
+    return is_admin(uid) or premium_until(uid) > time.time()
+
+def fmt_date(ts):
+    return time.strftime("%d.%m.%Y", time.localtime(ts))
+
+PREMIUM_OFFER = ("<b>Assalomu alaykum {name}!</b>\n\n"
+                 "Bu boʻlimimizda hozirgi kunda trend boʻlayotgan barcha turdagi musiqalar akkordlari va tutoriallari "
+                 "mavjud, bu boʻlimimiz orqali siz gitara chalishni tez oʻrganib doʻstlaringizni hayron qoldirishingiz mumkin🤩🎸\n\n"
+                 "<b>Obuna boʻlishni istasanggiz pastdagi tugmalardan birini bosing⬇️</b>")
 
 # ---------- Kontent ----------
 LESSONS = [
@@ -142,10 +166,11 @@ WELCOME = "Salom, {name}! 🎸\nGitara chalishni noldan oʻrganamiz. Boʻlimni t
 # ---------- Klaviaturalar ----------
 def main_kb():
     b = InlineKeyboardBuilder()
-    for text, data in [("🎬 Video darslar", "videos"), ("📚 Darslar", "lessons"), ("🎸 Akkordlar", "chords"),
-                       ("🎵 Sozlash", "tuning"), ("🥁 Ritm", "rhythm"), ("ℹ️ Bot haqida", "about")]:
+    for text, data in [("🎬 Video darslar", "videos"), ("💎 Premium", "premium"), ("📚 Darslar", "lessons"),
+                       ("🎸 Akkordlar", "chords"), ("🎵 Sozlash", "tuning"), ("🥁 Ritm", "rhythm"),
+                       ("ℹ️ Bot haqida", "about")]:
         b.button(text=text, callback_data=data)
-    return b.adjust(1, 2, 2, 1).as_markup()
+    return b.adjust(2, 2, 2, 1).as_markup()
 
 def back_kb(to="home"):
     b = InlineKeyboardBuilder()
@@ -172,14 +197,21 @@ async def show(cb: CallbackQuery, text, kb, video=None):
     await cb.answer()
 
 # ---------- Video darslar: koʻrinishlar ----------
-def video_menu(uid):
+def video_menu(uid, prem=False):
+    secs = [s for s in DATA["sections"] if s.get("premium", False) == prem]
     b = InlineKeyboardBuilder()
-    for s in DATA["sections"]:
+    for s in secs:
         b.button(text=f"📁 {s['title']} ({len(s['videos'])})", callback_data=f"vs_{s['id']}")
     if is_admin(uid):
-        b.button(text="➕ Boʻlim qoʻshish", callback_data="addsec")
+        b.button(text="➕ Boʻlim qoʻshish", callback_data=f"addsec_{int(prem)}")
     b.button(text="⬅️ Orqaga", callback_data="home")
-    text = "<b>🎬 Video darslar</b>\n" + ("Boʻlimni tanlang:" if DATA["sections"] else "Hozircha video darslar yoʻq.")
+    if prem:
+        head = "<b>💎 Premium</b>\n"
+        if not is_admin(uid):
+            head += f"Obunangiz {fmt_date(premium_until(uid))} gacha faol.\n"
+    else:
+        head = "<b>🎬 Video darslar</b>\n"
+    text = head + ("Boʻlimni tanlang:" if secs else "Hozircha bu yerda video yoʻq.")
     return text, b.adjust(1).as_markup()
 
 def section_view(sid, uid):
@@ -192,7 +224,7 @@ def section_view(sid, uid):
     if is_admin(uid):
         b.button(text="➕ Video qoʻshish", callback_data=f"addvid_{sid}")
         b.button(text="🗑 Boʻlimni oʻchirish", callback_data=f"delsec_{sid}")
-    b.button(text="⬅️ Orqaga", callback_data="videos")
+    b.button(text="⬅️ Orqaga", callback_data="premium" if s.get("premium") else "videos")
     text = f"<b>📁 {esc(s['title'])}</b>\n" + ("Videoni tanlang:" if s["videos"] else "Bu boʻlimda hali video yoʻq.")
     return text, b.adjust(1).as_markup()
 
@@ -226,8 +258,25 @@ async def home(cb: CallbackQuery):
 async def videos(cb: CallbackQuery):
     await show(cb, *video_menu(cb.from_user.id))
 
+async def premium_offer(cb: CallbackQuery):
+    b = InlineKeyboardBuilder()
+    for key, (name, _, stars) in PLANS.items():
+        b.button(text=f"{name} — {stars} ⭐", callback_data=f"buy_{key}")
+    b.button(text="⬅️ Orqaga", callback_data="home")
+    await show(cb, PREMIUM_OFFER.format(name=esc(cb.from_user.first_name)), b.adjust(1).as_markup())
+
+@dp.callback_query(F.data == "premium")
+async def premium(cb: CallbackQuery):
+    if has_premium(cb.from_user.id):
+        await show(cb, *video_menu(cb.from_user.id, prem=True))
+    else:
+        await premium_offer(cb)
+
 @dp.callback_query(F.data.startswith("vs_"))
 async def section(cb: CallbackQuery):
+    s = sec(int(cb.data.split("_")[1]))
+    if s and s.get("premium") and not has_premium(cb.from_user.id):
+        return await premium_offer(cb)
     await show(cb, *section_view(int(cb.data.split("_")[1]), cb.from_user.id))
 
 @dp.callback_query(F.data.startswith("vv_"))
@@ -237,6 +286,8 @@ async def play_video(cb: CallbackQuery):
     s = sec(sid)
     if not s or i >= len(s["videos"]):
         return await show(cb, *section_view(sid, cb.from_user.id))
+    if s.get("premium") and not has_premium(cb.from_user.id):
+        return await premium_offer(cb)
     v, n = s["videos"][i], len(s["videos"])
     b = InlineKeyboardBuilder()
     nav = []
@@ -252,9 +303,10 @@ async def play_video(cb: CallbackQuery):
     await show(cb, f"<b>{esc(v['title'])}</b>\n{i+1}/{n}", b.as_markup(), video=v["file_id"])
 
 # ---------- Video darslar: admin ----------
-@dp.callback_query(F.data == "addsec", F.from_user.id == ADMIN_ID)
+@dp.callback_query(F.data.startswith("addsec_"), F.from_user.id == ADMIN_ID)
 async def add_section(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Adm.sec_title)
+    await state.update_data(prem=cb.data.endswith("_1"))
     await cb.message.answer("Yangi boʻlim nomini yozing.\nBekor qilish: /cancel")
     await cb.answer()
 
@@ -262,7 +314,8 @@ async def add_section(cb: CallbackQuery, state: FSMContext):
 async def save_section(m: Message, state: FSMContext):
     sid = DATA["next_id"]
     DATA["next_id"] += 1
-    DATA["sections"].append({"id": sid, "title": m.text.strip()[:60], "videos": []})
+    prem = (await state.get_data()).get("prem", False)
+    DATA["sections"].append({"id": sid, "title": m.text.strip()[:60], "videos": [], "premium": prem})
     await save_store()
     await state.clear()
     text, kb = section_view(sid, m.from_user.id)
@@ -317,9 +370,11 @@ async def del_section_ask(cb: CallbackQuery):
 @dp.callback_query(F.data.startswith("delsecy_"), F.from_user.id == ADMIN_ID)
 async def del_section(cb: CallbackQuery):
     sid = int(cb.data.split("_")[1])
-    DATA["sections"] = [s for s in DATA["sections"] if s["id"] != sid]
+    s = sec(sid)
+    prem = bool(s and s.get("premium"))
+    DATA["sections"] = [x for x in DATA["sections"] if x["id"] != sid]
     await save_store()
-    await show(cb, *video_menu(cb.from_user.id))
+    await show(cb, *video_menu(cb.from_user.id, prem))
 
 @dp.callback_query(F.data.startswith("delvid_"), F.from_user.id == ADMIN_ID)
 async def del_video(cb: CallbackQuery):
@@ -330,6 +385,75 @@ async def del_video(cb: CallbackQuery):
         s["videos"].pop(i)
         await save_store()
     await show(cb, *section_view(sid, cb.from_user.id))
+
+# ---------- Premium toʻlov (Telegram Stars) ----------
+@dp.callback_query(F.data.startswith("buy_"))
+async def buy(cb: CallbackQuery):
+    key = cb.data.split("_", 1)[1]
+    if key not in PLANS:
+        return await cb.answer()
+    name, days, stars = PLANS[key]
+    await cb.message.answer_invoice(
+        title=f"Premium — {name}",
+        description=f"«Gitara chalishni oʻrganish» Premium boʻlimiga {name}lik kirish.",
+        payload=key, currency="XTR", provider_token="",
+        prices=[LabeledPrice(label=f"Premium {name}", amount=stars)])
+    await cb.answer()
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery):
+    if q.invoice_payload in PLANS:
+        await q.answer(ok=True)
+    else:
+        await q.answer(ok=False, error_message="Tarif topilmadi, qaytadan urinib koʻring.")
+
+@dp.message(F.successful_payment)
+async def paid(m: Message):
+    pay = m.successful_payment
+    name, days, stars = PLANS.get(pay.invoice_payload, ("", 30, 0))
+    uid = str(m.from_user.id)
+    start_ts = max(time.time(), DATA["premium"].get(uid, 0))
+    DATA["premium"][uid] = start_ts + days * 86400
+    await save_store()
+    b = InlineKeyboardBuilder()
+    b.button(text="💎 Premiumga kirish", callback_data="premium")
+    await m.answer(f"✅ Toʻlov qabul qilindi! Premium {fmt_date(DATA['premium'][uid])} gacha faol.",
+                   reply_markup=b.as_markup())
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, f"💎 Yangi obuna: {esc(m.from_user.full_name)} "
+                                             f"(<code>{uid}</code>) — {name}, {pay.total_amount} ⭐\n"
+                                             f"Charge ID: <code>{pay.telegram_payment_charge_id}</code>")
+        except Exception:
+            pass
+
+@dp.message(Command("paysupport"))
+async def paysupport(m: Message):
+    contact = f"@{SUPPORT}" if SUPPORT else "bot administratori"
+    await m.answer(f"Toʻlov boʻyicha savol yoki muammo boʻlsa, {contact} ga yozing. "
+                   "Telegram qoʻllab-quvvatlash xizmati bu botdagi xaridlar boʻyicha yordam bera olmaydi.")
+
+@dp.message(Command("givepremium"), F.from_user.id == ADMIN_ID)
+async def give_premium(m: Message):
+    try:
+        _, uid, days = m.text.split()
+        start_ts = max(time.time(), DATA["premium"].get(uid, 0))
+        DATA["premium"][uid] = start_ts + int(days) * 86400
+        await save_store()
+        await m.answer(f"✅ {uid} ga premium {fmt_date(DATA['premium'][uid])} gacha berildi.")
+    except Exception:
+        await m.answer("Format: /givepremium FOYDALANUVCHI_ID KUN\nMasalan: /givepremium 123456789 30")
+
+@dp.message(Command("refund"), F.from_user.id == ADMIN_ID)
+async def refund(m: Message):
+    try:
+        _, uid, charge = m.text.split()
+        await bot.refund_star_payment(user_id=int(uid), telegram_payment_charge_id=charge)
+        DATA["premium"].pop(uid, None)
+        await save_store()
+        await m.answer("✅ Stars qaytarildi, premium oʻchirildi.")
+    except Exception as e:
+        await m.answer(f"Format: /refund FOYDALANUVCHI_ID CHARGE_ID\nXato: {esc(str(e))}")
 
 # ---------- Matnli darslar va boshqa boʻlimlar ----------
 @dp.callback_query(F.data == "lessons")
@@ -376,7 +500,8 @@ async def static_pages(cb: CallbackQuery):
 @dp.message(Command("stat"), F.from_user.id == ADMIN_ID)
 async def stat(m: Message):
     vids = sum(len(s["videos"]) for s in DATA["sections"])
-    await m.answer(f"👥 Foydalanuvchilar: {len(DATA['users'])}\n📁 Boʻlimlar: {len(DATA['sections'])}\n🎬 Videolar: {vids}")
+    active = sum(1 for t in DATA["premium"].values() if t > time.time())
+    await m.answer(f"💎 Faol premium: {active}\n👥 Foydalanuvchilar: {len(DATA['users'])}\n📁 Boʻlimlar: {len(DATA['sections'])}\n🎬 Videolar: {vids}")
 
 @dp.message(Command("send"), F.from_user.id == ADMIN_ID)
 async def send_all(m: Message):
