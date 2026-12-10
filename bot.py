@@ -1,22 +1,29 @@
 """@guitaruz_bot — Gitara chalishni oʻrganish (aiogram 3).
-BOT_TOKEN bo'lsa ishlaydi. WEBHOOK_URL yoki RENDER_EXTERNAL_URL bo'lsa — webhook rejimi, aks holda polling.
+Muhit oʻzgaruvchilari: BOT_TOKEN, ADMIN_ID, STORAGE_CHAT_ID (maʼlumotlar saqlanadigan yopiq kanal).
+WEBHOOK_URL yoki RENDER_EXTERNAL_URL boʻlsa — webhook rejimi, aks holda polling.
 """
-import asyncio, logging, os, sqlite3
+import asyncio, json, logging, os
+from html import escape as esc
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
+                           InputMediaDocument, Message)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("guitaruz")
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise SystemExit("BOT_TOKEN topilmadi")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+STORAGE_CHAT = int(os.getenv("STORAGE_CHAT_ID", "0"))
 BASE_URL = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
 PORT = int(os.getenv("PORT", "8080"))
 WEBHOOK_PATH = "/webhook"
@@ -25,13 +32,58 @@ SECRET = os.getenv("WEBHOOK_SECRET", "guitaruz_secret")
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# ---------- Ma'lumotlar bazasi ----------
-db = sqlite3.connect("users.db")
-db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")
+def is_admin(uid):
+    return uid == ADMIN_ID
 
-def add_user(u):
-    db.execute("INSERT OR IGNORE INTO users VALUES (?, ?)", (u.id, u.full_name))
-    db.commit()
+# ---------- Saqlash: yopiq kanaldagi pin qilingan JSON fayl ----------
+# Render bepul serverida disk qayta ishga tushganda tozalanadi, shuning uchun
+# boʻlimlar, videolar va foydalanuvchilar Telegram kanalida saqlanadi.
+DATA = {"sections": [], "users": {}, "next_id": 1}
+STORE_MSG_ID = None
+save_lock = asyncio.Lock()
+
+async def load_store():
+    global DATA, STORE_MSG_ID
+    if not STORAGE_CHAT:
+        log.warning("STORAGE_CHAT_ID yoʻq — maʼlumotlar faqat xotirada turadi va oʻchib ketadi!")
+        return
+    try:
+        chat = await bot.get_chat(STORAGE_CHAT)
+        pm = chat.pinned_message
+        if pm and pm.document:
+            f = await bot.download(pm.document)
+            DATA.update(json.loads(f.read().decode("utf-8")))
+            STORE_MSG_ID = pm.message_id
+            log.info("Maʼlumotlar yuklandi: %d boʻlim, %d foydalanuvchi",
+                     len(DATA["sections"]), len(DATA["users"]))
+    except Exception as e:
+        log.error("Maʼlumotlarni yuklab boʻlmadi: %s", e)
+
+async def save_store():
+    global STORE_MSG_ID
+    if not STORAGE_CHAT:
+        return
+    async with save_lock:
+        file = BufferedInputFile(json.dumps(DATA, ensure_ascii=False).encode("utf-8"),
+                                 filename="guitaruz_data.json")
+        try:
+            if STORE_MSG_ID:
+                await bot.edit_message_media(InputMediaDocument(media=file),
+                                             chat_id=STORAGE_CHAT, message_id=STORE_MSG_ID)
+            else:
+                m = await bot.send_document(STORAGE_CHAT, file, caption="Bot maʼlumotlari — oʻchirmang!")
+                await bot.pin_chat_message(STORAGE_CHAT, m.message_id, disable_notification=True)
+                STORE_MSG_ID = m.message_id
+        except Exception as e:
+            log.error("Saqlashda xato: %s", e)
+
+async def add_user(u):
+    if str(u.id) not in DATA["users"]:
+        DATA["users"][str(u.id)] = u.full_name
+        await save_store()
+
+def sec(sid):
+    return next((s for s in DATA["sections"] if s["id"] == sid), None)
 
 # ---------- Kontent ----------
 LESSONS = [
@@ -72,13 +124,6 @@ CHORDS = {  # E A D G B e
     "Hm": ("x24432", "Barre 2-ladda, 6-torni chalmang."),
 }
 
-# Dars raqami (0 dan boshlanadi) -> video file_id.
-# file_id olish: botga videoni admin akkauntdan yuboring, bot file_id ni qaytaradi.
-VIDEOS = {
-    # 0: "BAACAgIAAxkBAA...",
-    # 2: "BAACAgIAAxkBAA...",
-}
-
 TUNING = ("<b>🎵 Standart sozlash (EADGBE)</b>\n\n"
           "6-tor — E (Mi)\n5-tor — A (Lya)\n4-tor — D (Re)\n3-tor — G (Sol)\n2-tor — B (Si)\n1-tor — e (Mi)\n\n"
           "💡 Telefonga bepul tyuner ilovasini oʻrnating yoki 5-ladda qoʻshni torni tekshiring: "
@@ -97,10 +142,10 @@ WELCOME = "Salom, {name}! 🎸\nGitara chalishni noldan oʻrganamiz. Boʻlimni t
 # ---------- Klaviaturalar ----------
 def main_kb():
     b = InlineKeyboardBuilder()
-    for text, data in [("📚 Darslar", "lessons"), ("🎸 Akkordlar", "chords"),
+    for text, data in [("🎬 Video darslar", "videos"), ("📚 Darslar", "lessons"), ("🎸 Akkordlar", "chords"),
                        ("🎵 Sozlash", "tuning"), ("🥁 Ritm", "rhythm"), ("ℹ️ Bot haqida", "about")]:
         b.button(text=text, callback_data=data)
-    return b.adjust(2).as_markup()
+    return b.adjust(1, 2, 2, 1).as_markup()
 
 def back_kb(to="home"):
     b = InlineKeyboardBuilder()
@@ -110,7 +155,7 @@ def back_kb(to="home"):
 async def show(cb: CallbackQuery, text, kb, video=None):
     msg = cb.message
     if video or msg.video:
-        # video xabarni matnga (yoki aksincha) tahrirlab bo'lmaydi: eskisini o'chirib, yangisini yuboramiz
+        # video xabarni matnga (yoki aksincha) tahrirlab boʻlmaydi: eskisini oʻchirib, yangisini yuboramiz
         try:
             await msg.delete()
         except Exception:
@@ -123,19 +168,170 @@ async def show(cb: CallbackQuery, text, kb, video=None):
         try:
             await msg.edit_text(text, reply_markup=kb)
         except Exception:
-            pass  # matn o'zgarmagan bo'lsa
+            pass  # matn oʻzgarmagan boʻlsa
     await cb.answer()
 
-# ---------- Handlerlar ----------
+# ---------- Video darslar: koʻrinishlar ----------
+def video_menu(uid):
+    b = InlineKeyboardBuilder()
+    for s in DATA["sections"]:
+        b.button(text=f"📁 {s['title']} ({len(s['videos'])})", callback_data=f"vs_{s['id']}")
+    if is_admin(uid):
+        b.button(text="➕ Boʻlim qoʻshish", callback_data="addsec")
+    b.button(text="⬅️ Orqaga", callback_data="home")
+    text = "<b>🎬 Video darslar</b>\n" + ("Boʻlimni tanlang:" if DATA["sections"] else "Hozircha video darslar yoʻq.")
+    return text, b.adjust(1).as_markup()
+
+def section_view(sid, uid):
+    s = sec(sid)
+    if not s:
+        return video_menu(uid)
+    b = InlineKeyboardBuilder()
+    for i, v in enumerate(s["videos"]):
+        b.button(text=f"▶️ {v['title']}", callback_data=f"vv_{sid}_{i}")
+    if is_admin(uid):
+        b.button(text="➕ Video qoʻshish", callback_data=f"addvid_{sid}")
+        b.button(text="🗑 Boʻlimni oʻchirish", callback_data=f"delsec_{sid}")
+    b.button(text="⬅️ Orqaga", callback_data="videos")
+    text = f"<b>📁 {esc(s['title'])}</b>\n" + ("Videoni tanlang:" if s["videos"] else "Bu boʻlimda hali video yoʻq.")
+    return text, b.adjust(1).as_markup()
+
+def done_kb(sid):
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Tayyor", callback_data=f"vdone_{sid}")
+    return b.as_markup()
+
+class Adm(StatesGroup):
+    sec_title = State()
+    video = State()
+
+# ---------- Umumiy handlerlar ----------
 @dp.message(CommandStart())
-async def start(m: Message):
-    add_user(m.from_user)
-    await m.answer(WELCOME.format(name=m.from_user.first_name), reply_markup=main_kb())
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    await add_user(m.from_user)
+    await m.answer(WELCOME.format(name=esc(m.from_user.first_name)), reply_markup=main_kb())
+
+@dp.message(Command("cancel"))
+async def cancel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Bekor qilindi.", reply_markup=main_kb())
 
 @dp.callback_query(F.data == "home")
 async def home(cb: CallbackQuery):
-    await show(cb, WELCOME.format(name=cb.from_user.first_name), main_kb())
+    await show(cb, WELCOME.format(name=esc(cb.from_user.first_name)), main_kb())
 
+# ---------- Video darslar: obunachilar ----------
+@dp.callback_query(F.data == "videos")
+async def videos(cb: CallbackQuery):
+    await show(cb, *video_menu(cb.from_user.id))
+
+@dp.callback_query(F.data.startswith("vs_"))
+async def section(cb: CallbackQuery):
+    await show(cb, *section_view(int(cb.data.split("_")[1]), cb.from_user.id))
+
+@dp.callback_query(F.data.startswith("vv_"))
+async def play_video(cb: CallbackQuery):
+    _, sid, i = cb.data.split("_")
+    sid, i = int(sid), int(i)
+    s = sec(sid)
+    if not s or i >= len(s["videos"]):
+        return await show(cb, *section_view(sid, cb.from_user.id))
+    v, n = s["videos"][i], len(s["videos"])
+    b = InlineKeyboardBuilder()
+    nav = []
+    if i > 0:
+        nav.append(Btn(text="◀️ Oldingi", callback_data=f"vv_{sid}_{i-1}"))
+    if i < n - 1:
+        nav.append(Btn(text="Keyingi ▶️", callback_data=f"vv_{sid}_{i+1}"))
+    if nav:
+        b.row(*nav)
+    b.row(Btn(text="📁 Boʻlimga qaytish", callback_data=f"vs_{sid}"))
+    if is_admin(cb.from_user.id):
+        b.row(Btn(text="🗑 Videoni oʻchirish", callback_data=f"delvid_{sid}_{i}"))
+    await show(cb, f"<b>{esc(v['title'])}</b>\n{i+1}/{n}", b.as_markup(), video=v["file_id"])
+
+# ---------- Video darslar: admin ----------
+@dp.callback_query(F.data == "addsec", F.from_user.id == ADMIN_ID)
+async def add_section(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(Adm.sec_title)
+    await cb.message.answer("Yangi boʻlim nomini yozing.\nBekor qilish: /cancel")
+    await cb.answer()
+
+@dp.message(Adm.sec_title, F.text, ~F.text.startswith("/"), F.from_user.id == ADMIN_ID)
+async def save_section(m: Message, state: FSMContext):
+    sid = DATA["next_id"]
+    DATA["next_id"] += 1
+    DATA["sections"].append({"id": sid, "title": m.text.strip()[:60], "videos": []})
+    await save_store()
+    await state.clear()
+    text, kb = section_view(sid, m.from_user.id)
+    await m.answer("✅ Boʻlim yaratildi.\n\n" + text, reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("addvid_"), F.from_user.id == ADMIN_ID)
+async def add_video(cb: CallbackQuery, state: FSMContext):
+    sid = int(cb.data.split("_")[1])
+    await state.set_state(Adm.video)
+    await state.update_data(sid=sid)
+    await cb.message.answer("Videolarni birma-bir yuboring (istalgancha).\n"
+                            "Videoga yozilgan izoh (caption) — uning nomi boʻladi.\n"
+                            "Tugatgach «✅ Tayyor» ni bosing.", reply_markup=done_kb(sid))
+    await cb.answer()
+
+@dp.message(Adm.video, F.video, F.from_user.id == ADMIN_ID)
+async def save_video(m: Message, state: FSMContext):
+    sid = (await state.get_data()).get("sid")
+    s = sec(sid)
+    if not s:
+        await state.clear()
+        return await m.answer("Boʻlim topilmadi.", reply_markup=main_kb())
+    title = (m.caption or f"Video {len(s['videos']) + 1}").strip()[:60]
+    s["videos"].append({"file_id": m.video.file_id, "title": title})
+    await save_store()
+    await m.answer(f"✅ Qoʻshildi: {esc(title)}\nBoʻlimda {len(s['videos'])} ta video. Yana yuboring yoki «✅ Tayyor».",
+                   reply_markup=done_kb(sid))
+
+@dp.message(Adm.video, F.from_user.id == ADMIN_ID)
+async def not_video(m: Message):
+    await m.answer("Iltimos, video yuboring (fayl emas) yoki «✅ Tayyor» ni bosing.")
+
+@dp.callback_query(F.data.startswith("vdone_"), F.from_user.id == ADMIN_ID)
+async def video_done(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = section_view(int(cb.data.split("_")[1]), cb.from_user.id)
+    await cb.message.answer(text, reply_markup=kb)
+    await cb.answer()
+
+@dp.callback_query(F.data.startswith("delsec_"), F.from_user.id == ADMIN_ID)
+async def del_section_ask(cb: CallbackQuery):
+    sid = int(cb.data.split("_")[1])
+    s = sec(sid)
+    if not s:
+        return await show(cb, *video_menu(cb.from_user.id))
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Ha, oʻchirilsin", callback_data=f"delsecy_{sid}")
+    b.button(text="❌ Yoʻq", callback_data=f"vs_{sid}")
+    await show(cb, f"«{esc(s['title'])}» boʻlimi va undagi {len(s['videos'])} ta video oʻchirilsinmi?",
+               b.adjust(1).as_markup())
+
+@dp.callback_query(F.data.startswith("delsecy_"), F.from_user.id == ADMIN_ID)
+async def del_section(cb: CallbackQuery):
+    sid = int(cb.data.split("_")[1])
+    DATA["sections"] = [s for s in DATA["sections"] if s["id"] != sid]
+    await save_store()
+    await show(cb, *video_menu(cb.from_user.id))
+
+@dp.callback_query(F.data.startswith("delvid_"), F.from_user.id == ADMIN_ID)
+async def del_video(cb: CallbackQuery):
+    _, sid, i = cb.data.split("_")
+    sid, i = int(sid), int(i)
+    s = sec(sid)
+    if s and i < len(s["videos"]):
+        s["videos"].pop(i)
+        await save_store()
+    await show(cb, *section_view(sid, cb.from_user.id))
+
+# ---------- Matnli darslar va boshqa boʻlimlar ----------
 @dp.callback_query(F.data == "lessons")
 async def lessons(cb: CallbackQuery):
     b = InlineKeyboardBuilder()
@@ -154,7 +350,7 @@ async def lesson(cb: CallbackQuery):
     if i < len(LESSONS) - 1:
         b.button(text="Keyingi ▶️", callback_data=f"lesson_{i+1}")
     b.button(text="📚 Darslar", callback_data="lessons")
-    await show(cb, f"<b>{title}</b>\n\n{text}", b.adjust(2, 1).as_markup(), video=VIDEOS.get(i))
+    await show(cb, f"<b>{title}</b>\n\n{text}", b.adjust(2, 1).as_markup())
 
 @dp.callback_query(F.data == "chords")
 async def chords(cb: CallbackQuery):
@@ -176,40 +372,43 @@ async def chord(cb: CallbackQuery):
 async def static_pages(cb: CallbackQuery):
     await show(cb, {"tuning": TUNING, "rhythm": RHYTHM, "about": ABOUT}[cb.data], back_kb())
 
-# ---------- Admin ----------
+# ---------- Admin: statistika va tarqatish ----------
 @dp.message(Command("stat"), F.from_user.id == ADMIN_ID)
 async def stat(m: Message):
-    n = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    await m.answer(f"👥 Foydalanuvchilar: {n}")
+    vids = sum(len(s["videos"]) for s in DATA["sections"])
+    await m.answer(f"👥 Foydalanuvchilar: {len(DATA['users'])}\n📁 Boʻlimlar: {len(DATA['sections'])}\n🎬 Videolar: {vids}")
 
 @dp.message(Command("send"), F.from_user.id == ADMIN_ID)
 async def send_all(m: Message):
     if not m.reply_to_message:
         return await m.answer("Yubormoqchi boʻlgan xabarga reply qilib /send yozing.")
     ok = fail = 0
-    for (uid,) in db.execute("SELECT id FROM users").fetchall():
+    for uid in list(DATA["users"]):
         try:
-            await m.reply_to_message.copy_to(uid)
+            await m.reply_to_message.copy_to(int(uid))
             ok += 1
         except Exception:
             fail += 1
         await asyncio.sleep(0.05)
     await m.answer(f"✅ Yuborildi: {ok}\n❌ Xato: {fail}")
 
-@dp.message(F.video, F.from_user.id == ADMIN_ID)
-async def get_file_id(m: Message):
-    await m.answer(f"🎬 Video file_id:\n<code>{m.video.file_id}</code>\n\nBuni bot.py dagi VIDEOS ga qoʻying.")
+@dp.channel_post(F.text == "/id")
+async def channel_id(m: Message):
+    await m.answer(f"Kanal ID: <code>{m.chat.id}</code>")
 
 # ---------- Ishga tushirish ----------
 async def on_startup(bot: Bot):
-    await bot.set_webhook(f"{BASE_URL}{WEBHOOK_PATH}", secret_token=SECRET, drop_pending_updates=True)
+    await load_store()
+    if BASE_URL:
+        await bot.set_webhook(f"{BASE_URL}{WEBHOOK_PATH}", secret_token=SECRET, drop_pending_updates=True,
+                              allowed_updates=dp.resolve_used_update_types())
 
 async def health(request):
     return web.Response(text="OK")
 
 def main():
+    dp.startup.register(on_startup)
     if BASE_URL:
-        dp.startup.register(on_startup)
         app = web.Application()
         app.router.add_get("/", health)
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=SECRET).register(app, path=WEBHOOK_PATH)
@@ -218,7 +417,7 @@ def main():
     else:
         async def run():
             await bot.delete_webhook(drop_pending_updates=True)
-            await dp.start_polling(bot)
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
         asyncio.run(run())
 
 if __name__ == "__main__":
