@@ -83,6 +83,21 @@ async def add_user(u):
     if str(u.id) not in DATA["users"]:
         DATA["users"][str(u.id)] = u.full_name
         await save_store()
+        await notify_new_user(u)
+
+async def notify_new_user(u):
+    if not ADMIN_ID or u.id == ADMIN_ID:
+        return
+    text = (f"🆕 <b>Yangi obunachi!</b>\n\n"
+            f"👤 <a href=\"tg://user?id={u.id}\">{esc(u.full_name)}</a>\n"
+            f"🆔 <code>{u.id}</code>")
+    if u.username:
+        text += f"\n🔗 @{u.username}"
+    text += f"\n\n👥 Jami obunachilar: {len(DATA['users'])}"
+    try:
+        await bot.send_message(ADMIN_ID, text)
+    except Exception as e:
+        log.error("Admin'ga xabar yuborilmadi: %s", e)
 
 def sec(sid):
     return next((s for s in DATA["sections"] if s["id"] == sid), None)
