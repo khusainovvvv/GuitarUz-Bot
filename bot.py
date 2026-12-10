@@ -79,11 +79,24 @@ async def save_store():
         except Exception as e:
             log.error("Saqlashda xato: %s", e)
 
+_bg_tasks = set()
+
+def background(coro):
+    """Ishni fonda bajaradi: foydalanuvchi javobni kutib qolmaydi."""
+    async def safe():
+        try:
+            await coro
+        except Exception as e:
+            log.warning("Fon vazifasida xato: %s", e)
+    t = asyncio.create_task(safe())
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
 async def add_user(u):
     if str(u.id) not in DATA["users"]:
         DATA["users"][str(u.id)] = u.full_name
-        await save_store()
-        await notify_new_user(u)
+        background(save_store())
+        background(notify_new_user(u))
 
 async def notify_new_user(u):
     if not ADMIN_ID or u.id == ADMIN_ID:
@@ -193,23 +206,27 @@ def back_kb(to="home"):
     return b.as_markup()
 
 async def show(cb: CallbackQuery, text, kb, video=None):
+    try:
+        await cb.answer()  # tugmadagi yuklanish belgisini darhol oʻchiradi
+    except Exception:
+        pass
     msg = cb.message
     if video or msg.video:
         # video xabarni matnga (yoki aksincha) tahrirlab boʻlmaydi: eskisini oʻchirib, yangisini yuboramiz
-        try:
-            await msg.delete()
-        except Exception:
-            pass
         if video:
             await msg.answer_video(video, caption=text, reply_markup=kb)
         else:
             await msg.answer(text, reply_markup=kb)
+        background(msg.delete())
     else:
         try:
             await msg.edit_text(text, reply_markup=kb)
-        except Exception:
-            pass  # matn oʻzgarmagan boʻlsa
-    await cb.answer()
+        except Exception as e:
+            if "not modified" in str(e):
+                return  # matn oʻzgarmagan — hammasi joyida
+            # tahrirlab boʻlmasa, jim qolmasdan yangi xabar yuboramiz va xatoni logga yozamiz
+            log.error("edit_text xatosi (%s): %s", cb.data, e)
+            await msg.answer(text, reply_markup=kb)
 
 # ---------- Video darslar: koʻrinishlar ----------
 def video_menu(uid, prem=False):
@@ -535,6 +552,17 @@ async def send_all(m: Message):
 @dp.channel_post(F.text == "/id")
 async def channel_id(m: Message):
     await m.answer(f"Kanal ID: <code>{m.chat.id}</code>")
+
+@dp.errors()
+async def on_error(event):
+    log.exception("XATO: %s", event.exception)
+    upd = event.update
+    try:
+        if upd.callback_query:
+            await upd.callback_query.message.answer("⚠️ Xatolik yuz berdi, birozdan keyin qayta urinib koʻring.")
+    except Exception:
+        pass
+    return True
 
 # ---------- Ishga tushirish ----------
 async def on_startup(bot: Bot):
